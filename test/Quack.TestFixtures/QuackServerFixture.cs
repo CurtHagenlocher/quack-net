@@ -17,7 +17,11 @@ namespace Quack.TestFixtures;
 // the two fixtures drifting in setup details.
 public sealed class QuackServerFixture : IAsyncLifetime
 {
-    public const string DefaultDuckDbExePath = @"C:\src\duckdb\duckdb.exe";
+    // Override with the QUACK_DUCKDB_EXE environment variable.
+    public static readonly string DefaultDuckDbExePath =
+        Environment.GetEnvironmentVariable("QUACK_DUCKDB_EXE") is { Length: > 0 } fromEnv
+            ? fromEnv
+            : @"C:\src\duckdb\duckdb.exe";
 
     public string DuckDbExePath { get; init; } = DefaultDuckDbExePath;
     public string Token { get; private set; } = string.Empty;
@@ -38,7 +42,7 @@ public sealed class QuackServerFixture : IAsyncLifetime
         if (!File.Exists(DuckDbExePath))
         {
             throw new FileNotFoundException(
-                $"DuckDB executable not found at '{DuckDbExePath}'. Integration tests require a local v1.5+ build with the quack extension available.",
+                $"DuckDB executable not found at '{DuckDbExePath}'. Integration tests require a local DuckDB v2.0+ CLI (quack protocol v3); set QUACK_DUCKDB_EXE to point at it.",
                 DuckDbExePath);
         }
 
@@ -70,7 +74,9 @@ public sealed class QuackServerFixture : IAsyncLifetime
 
         StreamWriter input = _process.StandardInput;
         await input.WriteLineAsync(".bail on").ConfigureAwait(false);
-        await input.WriteLineAsync("INSTALL quack FROM core_nightly;").ConfigureAwait(false);
+        // quack is a core extension (autoinstalled since DuckDB 1.5.3); the
+        // explicit INSTALL just fails fast if the extension repo is unreachable.
+        await input.WriteLineAsync("INSTALL quack;").ConfigureAwait(false);
         await input.WriteLineAsync("LOAD quack;").ConfigureAwait(false);
         // spatial is preinstalled by the user; LOAD is enough. Best-effort
         // INSTALL keeps the fixture usable on machines where it's absent.

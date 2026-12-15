@@ -3,8 +3,9 @@
 A pure-managed .NET client and Apache Arrow ADBC driver for DuckDB's `quack`
 remote protocol.
 
-> Status: experimental. The wire format (`v1.5-variegata`) and DuckDB's
-> server-side support are still in flux. Treat this as a moving target.
+> Status: experimental. The wire format (quack protocol version 3, as served
+> by DuckDB 2.0) and DuckDB's server-side support are still in flux. Treat
+> this as a moving target.
 
 ## What's in the box
 
@@ -16,17 +17,21 @@ remote protocol.
 
 ## Server requirements
 
-You need a DuckDB build that supports the `quack` extension. Today that means
-DuckDB **v1.5+** with the `quack` extension installed from `core_nightly`, and
-the protocol revision pinned to `v1.5-variegata`
-(`SerializationCompatibility(7)`). The integration test fixture installs the
-extension on demand:
+You need DuckDB **v2.0+**. This client speaks quack protocol version 3
+(duckdb-quack `v2.0-cyanoptera`); DuckDB 1.5.x servers speak version 1 and
+reject it at the handshake. `quack` is a core extension and autoloads, so no
+special repository is needed:
 
 ```sql
-INSTALL quack FROM core_nightly;
+INSTALL quack;   -- optional, it autoinstalls on first use
 LOAD quack;
 CALL quack_serve('quack:127.0.0.1:9494', token => 'your-token');
 ```
+
+Sessions hold a heartbeat lease (60 seconds by default, set with
+`QuackConnection.OpenAsync(..., heartbeatTimeout: ...)`). An open
+`QuackConnection` renews it in the background, so idle connections stay valid
+until they are disposed.
 
 ## Using `Quack` from .NET
 
@@ -148,8 +153,8 @@ tools), clang on Linux, and the Xcode command-line tools on macOS.
 dotnet build
 dotnet test test/Quack.Tests
 
-# Integration + ADBC tests (require a local duckdb with the quack extension;
-# point QuackServerFixture.DuckDbExePath at it)
+# Integration + ADBC tests (require a local DuckDB 2.0+ CLI; set
+# QUACK_DUCKDB_EXE to its path, default C:\src\duckdb\duckdb.exe)
 dotnet test test/Quack.IntegrationTests
 dotnet test test/Quack.Adbc.Tests
 

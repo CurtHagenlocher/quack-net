@@ -9,18 +9,21 @@ namespace Quack.Data;
 
 // Port of duckdb::Vector::Deserialize for the read path.
 //
-// Wire layout (with SerializationCompatibility v7):
+// Wire layout (DuckDB 2.0, StorageVersion V2_0_0; older layouts still read):
 //   field 90  vector_type            (uint8 LEB128; default FLAT)
 //   field 91  sel_vector or seq_start (raw / signed LEB128, depending on vector_type)
 //   field 92  dict_count or seq_increment
 //   field 99  geometry_format        (GEOMETRY only)
 //   field 100 has_validity_mask      (bool)
 //   field 101 validity               (raw bytes)
-//   field 102 data                   (constant-size: raw bytes; VARCHAR/GEOM: list<string>)
+//   field 102 data                   (constant-size: raw bytes; GEOMETRY, and pre-2.0 VARCHAR: list<string>)
 //   field 103 children (STRUCT) or array_size (ARRAY)
 //   field 104 list_size (LIST) or child (ARRAY)
 //   field 105 entries (LIST, list<{offset, length}>)
 //   field 106 child (LIST)
+//   field 107 byte_data_length       (VARCHAR-physical, 2.0+: optional_idx)
+//   field 108 length_data            (VARCHAR-physical, 2.0+: raw uint32 per row)
+//   field 109 byte_data              (VARCHAR-physical, 2.0+: raw concatenated bytes)
 internal static class VectorReader
 {
     public static DuckDbColumn Read(BinaryDeserializer reader, LogicalType type, int count)
@@ -42,8 +45,9 @@ internal static class VectorReader
             case VectorType.Dictionary:
                 return ReadDictionary(reader, type, count);
             case VectorType.Fsst:
+            case VectorType.Shredded:
                 throw new SerializationException(
-                    $"VectorType.{vectorType} is not yet supported by the MVP client.");
+                    $"VectorType.{vectorType} (column type {type}) is not yet supported by the MVP client.");
             default:
                 throw new SerializationException($"Unknown VectorType value {(int)vectorType}.");
         }
@@ -229,7 +233,21 @@ internal static class VectorReader
 
     private static VarBytesColumn ReadVarcharColumn(BinaryDeserializer reader, LogicalType type, int count, ValidityMask validity)
     {
-        reader.BeginProperty(fieldId: 102);
+        // DuckDB 2.0 (StorageVersion V2_0_0) writes VARCHAR/BLOB/BIT columns as
+        // two blobs (fields 107-109) instead of a list of strings (field 102).
+        // GEOMETRY still uses the list. Field ids arrive in increasing order,
+        // so probe for the older, lower-numbered layout first.
+        if (!reader.TryBeginProperty(fieldId: 102))
+        {
+            reader.BeginProperty(fieldId: 107);
+            ulong? byteDataLength = Protocol.OptionalIdx.Decode(reader.ReadUInt64());
+            if (byteDataLength is not ulong length)
+            {
+                throw new SerializationException("VARCHAR vector has neither a string list (102) nor a byte_data_length (107).");
+            }
+            return ReadVarcharColumnV2(reader, type, count, validity, length);
+        }
+
         ulong listCount = reader.BeginList();
         if (listCount != (ulong)count)
         {
@@ -246,6 +264,53 @@ internal static class VectorReader
             values[i] = validity.IsValid(i) ? raw : (ReadOnlyMemory<byte>?)null;
         }
         reader.EndList();
+        return new VarBytesColumn { Type = type, Count = count, Validity = validity, Values = values };
+    }
+
+    // Vector::Deserialize's "new serialization" for VARCHAR-physical columns:
+    //   field 107 byte_data_length -- optional_idx, total bytes of all valid strings
+    //   field 108 length_data      -- raw bytes: one little-endian uint32 per row
+    //                                 (0 for a null row)
+    //   field 109 byte_data        -- raw bytes: the valid strings, concatenated
+    //                                 in row order
+    private static VarBytesColumn ReadVarcharColumnV2(
+        BinaryDeserializer reader, LogicalType type, int count, ValidityMask validity, ulong byteDataLength)
+    {
+        reader.BeginProperty(fieldId: 108);
+        ReadOnlyMemory<byte> lengthData = reader.ReadDataMemory();
+        int expectedLengthBytes = sizeof(uint) * count;
+        if (lengthData.Length != expectedLengthBytes)
+        {
+            throw new SerializationException(
+                $"VARCHAR length_data is {lengthData.Length} bytes; expected {expectedLengthBytes} ({sizeof(uint)} per row * {count} rows).");
+        }
+
+        reader.BeginProperty(fieldId: 109);
+        ReadOnlyMemory<byte> byteData = reader.ReadDataMemory();
+        if ((ulong)byteData.Length != byteDataLength)
+        {
+            throw new SerializationException(
+                $"VARCHAR byte_data is {byteData.Length} bytes but byte_data_length says {byteDataLength}.");
+        }
+
+        ReadOnlySpan<uint> lengths = MemoryMarshal.Cast<byte, uint>(lengthData.Span);
+        ReadOnlyMemory<byte>?[] values = new ReadOnlyMemory<byte>?[count];
+        int offset = 0;
+        for (int i = 0; i < count; i++)
+        {
+            if (!validity.IsValid(i))
+            {
+                continue;
+            }
+            uint length = lengths[i];
+            if (length > (uint)(byteData.Length - offset))
+            {
+                throw new SerializationException(
+                    "Failed to deserialize vector: string lengths exceed the serialized string data.");
+            }
+            values[i] = byteData.Slice(offset, (int)length);
+            offset += (int)length;
+        }
         return new VarBytesColumn { Type = type, Count = count, Validity = validity, Values = values };
     }
 

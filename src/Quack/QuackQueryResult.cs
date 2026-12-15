@@ -11,24 +11,33 @@ namespace Quack;
 
 // Streaming result for a prepared SQL query. The first batch of chunks arrives
 // with the PrepareResponse; subsequent batches are pulled via FetchRequest.
-// Iterate via GetChunksAsync until the server returns a FetchResponse with
-// no chunks, which is the authoritative end-of-stream signal.
+//
+// Quack v3 numbers the fetched batches densely from 1 (after the ones the
+// PREPARE response carried). Each FetchRequest names the batch it wants and
+// acknowledges the ones before it, so the server can free them. The stream
+// ends with a FetchResponse that carries no chunks and reports the batch
+// count, which we check against what we received.
 //
 // Cancelling the token passed to GetChunksAsync/ToListAsync aborts the local
-// HTTP wait for the next batch but does not interrupt server-side execution
-// of the query that produced this result — see the cancellation note on
-// QuackConnection for the underlying reason (v1.5-variegata).
+// HTTP wait for the next batch but does not interrupt server-side execution;
+// use QuackConnection.CancelAsync(QueryUuid) for that.
 public sealed class QuackQueryResult
 {
     private readonly QuackTransport _transport;
     private readonly string _connectionId;
     private readonly IReadOnlyList<DuckDbChunk> _firstBatch;
     private readonly bool _needsMoreFetch;
-    private readonly Int128 _resultUuid;
+    private readonly Int128 _queryUuid;
 
     public IReadOnlyList<LogicalType> ColumnTypes { get; }
     public IReadOnlyList<string> ColumnNames { get; }
-    public Int128 ResultUuid => _resultUuid;
+
+    // The client-chosen id the query ran under; pass it to
+    // QuackConnection.CancelAsync to interrupt this query.
+    public Int128 QueryUuid => _queryUuid;
+
+    [Obsolete("Renamed to QueryUuid in quack protocol v3.")]
+    public Int128 ResultUuid => _queryUuid;
 
     internal QuackQueryResult(
         QuackTransport transport,
@@ -37,7 +46,7 @@ public sealed class QuackQueryResult
         IReadOnlyList<string> columnNames,
         IReadOnlyList<DuckDbChunk> firstBatch,
         bool needsMoreFetch,
-        Int128 resultUuid)
+        Int128 queryUuid)
     {
         _transport = transport;
         _connectionId = connectionId;
@@ -45,7 +54,7 @@ public sealed class QuackQueryResult
         ColumnNames = columnNames;
         _firstBatch = firstBatch;
         _needsMoreFetch = needsMoreFetch;
-        _resultUuid = resultUuid;
+        _queryUuid = queryUuid;
     }
 
     public async IAsyncEnumerable<DuckDbChunk> GetChunksAsync(
@@ -61,6 +70,7 @@ public sealed class QuackQueryResult
             yield break;
         }
 
+        ulong nextBatch = 1;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -69,14 +79,29 @@ public sealed class QuackQueryResult
                 new FetchRequestMessage
                 {
                     ConnectionId = _connectionId,
-                    Uuid = _resultUuid,
+                    QueryUuid = _queryUuid,
+                    BatchIndex = nextBatch,
+                    AckIndex = nextBatch - 1,
                 },
                 cancellationToken).ConfigureAwait(false);
 
             if (response.IsEndOfStream)
             {
+                ulong received = nextBatch - 1;
+                if (response.TotalBatches is ulong total && total != received)
+                {
+                    throw new QuackException(
+                        $"Quack server reports {total} result batches, but the client received {received}.");
+                }
                 yield break;
             }
+
+            if (response.BatchIndex is ulong index && index != nextBatch)
+            {
+                throw new QuackException(
+                    $"Asked the quack server for result batch {nextBatch} but it sent batch {index}.");
+            }
+            nextBatch++;
 
             foreach (DuckDbChunk chunk in response.Results)
             {

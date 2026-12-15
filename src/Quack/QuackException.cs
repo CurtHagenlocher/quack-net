@@ -14,4 +14,18 @@ public class QuackException : Exception
         : base(message, innerException)
     {
     }
+
+    // DuckDB's exception type name for an error the server raised, such as
+    // "Catalog", "Binder", "Constraint" or "Interrupt". Empty when the error
+    // did not come from the server, or the server did not send one.
+    public string ServerExceptionType { get; init; } = string.Empty;
+
+    // Extra info DuckDB attached to the server error (for example
+    // "error_subtype"). Empty when there is none.
+    public IReadOnlyDictionary<string, string> ServerExtraInfo { get; init; } = new Dictionary<string, string>();
+
+    // The server reported that its own database was invalidated by this
+    // error. Neither this connection nor a reconnect will work until the
+    // server is restarted.
+    public bool ServerMustInvalidate { get; init; }
 }

@@ -72,6 +72,60 @@ public class DataChunkReaderTests
     }
 
     [Fact]
+    public void Read_VarcharColumn_DuckDb20LengthAndByteBlobs()
+    {
+        // DuckDB 2.0 layout: 107 byte_data_length, 108 one uint32 length per
+        // row (0 for nulls), 109 the valid strings concatenated.
+        // Rows: "ab", NULL, "", "xyz".
+        byte[] bytes = EncodeChunk(rowCount: 4,
+            (new LogicalType(LogicalTypeId.Varchar), s =>
+            {
+                WriteFlatHeader(s, hasValidity: true);
+                byte[] mask = new byte[8];
+                mask[0] = 0b0000_1101;
+                s.WriteBlob(mask);
+                s.WriteProperty(fieldId: 107, 5UL);
+                byte[] lengths = new byte[16];
+                BinaryPrimitives.WriteUInt32LittleEndian(lengths.AsSpan(0, 4), 2);
+                BinaryPrimitives.WriteUInt32LittleEndian(lengths.AsSpan(4, 4), 0);
+                BinaryPrimitives.WriteUInt32LittleEndian(lengths.AsSpan(8, 4), 0);
+                BinaryPrimitives.WriteUInt32LittleEndian(lengths.AsSpan(12, 4), 3);
+                s.WriteFieldId(108);
+                s.WriteBlob(lengths);
+                s.WriteFieldId(109);
+                s.WriteBlob("abxyz"u8);
+            }));
+
+        DuckDbChunk chunk = DataChunkReader.Read(new BinaryDeserializer(bytes));
+
+        VarBytesColumn col = Assert.IsType<VarBytesColumn>(chunk.Columns[0]);
+        Assert.Equal("ab"u8.ToArray(), col.Values[0]!.Value.ToArray());
+        Assert.True(col.IsNull(1));
+        Assert.Null(col.Values[1]);
+        Assert.Empty(col.Values[2]!.Value.ToArray());
+        Assert.Equal("xyz"u8.ToArray(), col.Values[3]!.Value.ToArray());
+    }
+
+    [Fact]
+    public void Read_VarcharColumn_DuckDb20_LengthsOverrunBytes_Throws()
+    {
+        byte[] bytes = EncodeChunk(rowCount: 1,
+            (new LogicalType(LogicalTypeId.Varchar), s =>
+            {
+                WriteFlatHeader(s, hasValidity: false);
+                s.WriteProperty(fieldId: 107, 2UL);
+                byte[] lengths = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(lengths, 3);
+                s.WriteFieldId(108);
+                s.WriteBlob(lengths);
+                s.WriteFieldId(109);
+                s.WriteBlob("ab"u8);
+            }));
+
+        Assert.Throws<SerializationException>(() => DataChunkReader.Read(new BinaryDeserializer(bytes)));
+    }
+
+    [Fact]
     public void Read_IntegerColumn_ConstantVector_BroadcastsToRowCount()
     {
         byte[] bytes = EncodeChunk(rowCount: 4,

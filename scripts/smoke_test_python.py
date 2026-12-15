@@ -62,7 +62,7 @@ def start_duckdb_quack(duckdb_exe: Path, port: int, token: str) -> subprocess.Po
     )
     assert proc.stdin is not None
     proc.stdin.write(".bail on\n")
-    proc.stdin.write("INSTALL quack FROM core_nightly;\n")
+    proc.stdin.write("INSTALL quack;\n")
     proc.stdin.write("LOAD quack;\n")
     proc.stdin.write(f"CALL quack_serve('quack:127.0.0.1:{port}', token => '{token}');\n")
     proc.stdin.flush()
